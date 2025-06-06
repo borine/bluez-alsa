@@ -45,6 +45,7 @@ libbluealsad_la_SOURCES = \
 	dbus/org.bluez.c \
 	error.c \
 	hci.c \
+	hci-usb.c \
 	io.c \
 	rtp.c \
 	sco.c \
