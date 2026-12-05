@@ -1361,6 +1361,16 @@ int ba_transport_set_media_state(
 	bool changed = t->media.state != state;
 	t->media.state = state;
 
+	/* If the transport is already stopping then a state change to idle
+	 * indicates that the stop is complete and there is no more to be
+	 * done. Otherwise, idle indicates that the remote device has
+	 * released the transport so we need to stop. We need to test the stopping
+	 * flag before signalling the state change because that signal may cause
+	 * it to be reset by the thread manager */
+	bool need_to_stop = false;
+	if (changed && state == BLUEZ_MEDIA_TRANSPORT_STATE_IDLE && !t->stopping)
+		need_to_stop = true;
+
 	pthread_mutex_unlock(&t->bt_fd_mtx);
 
 	if (changed) {
@@ -1369,7 +1379,9 @@ int ba_transport_set_media_state(
 
 		switch (state) {
 		case BLUEZ_MEDIA_TRANSPORT_STATE_IDLE:
-			return ba_transport_stop(t);
+			if (need_to_stop)
+				return ba_transport_stop(t);
+			return 0;
 		case BLUEZ_MEDIA_TRANSPORT_STATE_PENDING:
 			/* When transport is marked as pending, try to acquire transport,
 			 * but only if we are handing A2DP sink profile. For source profile,
