@@ -1377,8 +1377,9 @@ static int bluealsa_poll_revents(snd_pcm_ioplug_t * io, struct pollfd * pfd,
 
 	if (pfd[0].revents & POLLIN) {
 
-		eventfd_t event;
-		eventfd_read(pcm->event_fd, &event);
+		eventfd_t event = 0;
+		while (eventfd_read(pcm->event_fd, &event) == -1 && errno == EINTR)
+			continue;
 
 		if (event & 0xDEAD0000)
 			goto fail;
