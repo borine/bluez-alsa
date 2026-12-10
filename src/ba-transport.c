@@ -51,21 +51,43 @@
 #include "shared/rt.h"
 #include "storage.h"
 
-static int ba_transport_pcms_full_lock(struct ba_transport * t) {
+static int ba_transport_pcms_client_lock(struct ba_transport * t) {
 	if (BA_TRANSPORT_PROFILE_IS_MEDIA(t)) {
-		/* lock client mutexes first to avoid deadlock */
 		pthread_mutex_lock(&t->media.pcm.client_mtx);
 		pthread_mutex_lock(&t->media.pcm_bc.client_mtx);
-		/* lock PCM data mutexes */
+		return 0;
+	}
+	if (BA_TRANSPORT_PROFILE_IS_SCO(t)) {
+		pthread_mutex_lock(&t->sco.pcm_spk.client_mtx);
+		pthread_mutex_lock(&t->sco.pcm_mic.client_mtx);
+		return 0;
+	}
+	errno = EINVAL;
+	return -1;
+}
+
+static int ba_transport_pcms_client_unlock(struct ba_transport * t) {
+	if (BA_TRANSPORT_PROFILE_IS_MEDIA(t)) {
+		pthread_mutex_unlock(&t->media.pcm.client_mtx);
+		pthread_mutex_unlock(&t->media.pcm_bc.client_mtx);
+		return 0;
+	}
+	if (BA_TRANSPORT_PROFILE_IS_SCO(t)) {
+		pthread_mutex_unlock(&t->sco.pcm_spk.client_mtx);
+		pthread_mutex_unlock(&t->sco.pcm_mic.client_mtx);
+		return 0;
+	}
+	errno = EINVAL;
+	return -1;
+}
+
+static int ba_transport_pcms_data_lock(struct ba_transport * t) {
+	if (BA_TRANSPORT_PROFILE_IS_MEDIA(t)) {
 		pthread_mutex_lock(&t->media.pcm.mutex);
 		pthread_mutex_lock(&t->media.pcm_bc.mutex);
 		return 0;
 	}
 	if (BA_TRANSPORT_PROFILE_IS_SCO(t)) {
-		/* lock client mutexes first to avoid deadlock */
-		pthread_mutex_lock(&t->sco.pcm_spk.client_mtx);
-		pthread_mutex_lock(&t->sco.pcm_mic.client_mtx);
-		/* lock PCM data mutexes */
 		pthread_mutex_lock(&t->sco.pcm_spk.mutex);
 		pthread_mutex_lock(&t->sco.pcm_mic.mutex);
 		return 0;
@@ -74,23 +96,35 @@ static int ba_transport_pcms_full_lock(struct ba_transport * t) {
 	return -1;
 }
 
-static int ba_transport_pcms_full_unlock(struct ba_transport * t) {
+static int ba_transport_pcms_data_unlock(struct ba_transport * t) {
 	if (BA_TRANSPORT_PROFILE_IS_MEDIA(t)) {
 		pthread_mutex_unlock(&t->media.pcm.mutex);
 		pthread_mutex_unlock(&t->media.pcm_bc.mutex);
-		pthread_mutex_unlock(&t->media.pcm.client_mtx);
-		pthread_mutex_unlock(&t->media.pcm_bc.client_mtx);
 		return 0;
 	}
 	if (BA_TRANSPORT_PROFILE_IS_SCO(t)) {
 		pthread_mutex_unlock(&t->sco.pcm_spk.mutex);
 		pthread_mutex_unlock(&t->sco.pcm_mic.mutex);
-		pthread_mutex_unlock(&t->sco.pcm_spk.client_mtx);
-		pthread_mutex_unlock(&t->sco.pcm_mic.client_mtx);
 		return 0;
 	}
 	errno = EINVAL;
 	return -1;
+}
+
+/* lock client mutexes first to avoid deadlock */
+inline static int ba_transport_pcms_full_lock(struct ba_transport * t) {
+	int result;
+	if ((result = ba_transport_pcms_client_lock(t)) == 0)
+		result = ba_transport_pcms_data_lock(t);
+	return result;
+}
+
+/* unlock client mutexes last to avoid deadlock */
+inline static int ba_transport_pcms_full_unlock(struct ba_transport * t) {
+	int result;
+	if ((result = ba_transport_pcms_data_unlock(t)) == 0)
+		result = ba_transport_pcms_client_unlock(t);
+	return result;
 }
 
 static void transport_threads_cancel(struct ba_transport * t) {
@@ -114,11 +148,13 @@ static void transport_threads_cancel(struct ba_transport * t) {
 
 static void transport_threads_cancel_if_no_clients(struct ba_transport * t) {
 
-	/* Hold PCM client and data locks. The data lock is required because we
-	 * are going to check the PCM FIFO file descriptor. The client lock is
-	 * required to prevent PCM clients from opening PCM in the middle of our
-	 * inactivity check. */
-	ba_transport_pcms_full_lock(t);
+	/* Hold PCM client locks so that no client can open a PCM in the middle
+	 * of our cancellation procedure. */
+	ba_transport_pcms_client_lock(t);
+
+	/* Hold PCM data locks because we are going to check the PCM FIFO file
+	 * descriptor. */
+	ba_transport_pcms_data_lock(t);
 
 	/* Hold BT lock, because we are going to modify
 	 * the IO transports stopping flag. */
@@ -165,11 +201,13 @@ static void transport_threads_cancel_if_no_clients(struct ba_transport * t) {
 		}
 	}
 
-	ba_transport_pcms_full_unlock(t);
+	ba_transport_pcms_data_unlock(t);
 
-	if (stop) {
+	if (stop)
 		transport_threads_cancel(t);
-	}
+
+	/* Now that cancellation is complete we can allow clients to open a PCM */
+	ba_transport_pcms_client_unlock(t);
 
 }
 
@@ -1341,6 +1379,16 @@ int ba_transport_set_media_state(
 	bool changed = t->media.state != state;
 	t->media.state = state;
 
+	/* If the transport is already stopping then a state change to idle
+	 * indicates that the stop is complete and there is no more to be
+	 * done. Otherwise, idle indicates that the remote device has
+	 * released the transport so we need to stop. We need to test the stopping
+	 * flag before signalling the state change because that signal may cause
+	 * it to be reset by the thread manager */
+	bool need_to_stop = false;
+	if (changed && state == BLUEZ_MEDIA_TRANSPORT_STATE_IDLE && !t->stopping)
+		need_to_stop = true;
+
 	pthread_mutex_unlock(&t->bt_fd_mtx);
 
 	if (changed) {
@@ -1349,7 +1397,9 @@ int ba_transport_set_media_state(
 
 		switch (state) {
 		case BLUEZ_MEDIA_TRANSPORT_STATE_IDLE:
-			return ba_transport_stop(t);
+			if (need_to_stop)
+				return ba_transport_stop(t);
+			return 0;
 		case BLUEZ_MEDIA_TRANSPORT_STATE_PENDING:
 			/* When transport is marked as pending, try to acquire transport,
 			 * but only if we are handing A2DP sink profile. For source profile,

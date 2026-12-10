@@ -615,7 +615,7 @@ fail:
 	 * server PCM connection has been closed and re-opened. The only way to
 	 * achieve that is to tell the application that the PCM is disconnected. */
 	pcm->connected = false;
-	eventfd_write(pcm->event_fd, 0xDEAD0000);
+	eventfd_write(pcm->event_fd, 1);
 
 	/* wait for cancellation from main thread */
 	for (;;)
@@ -1381,11 +1381,9 @@ static int bluealsa_poll_revents(snd_pcm_ioplug_t * io, struct pollfd * pfd,
 
 	if (pfd[0].revents & POLLIN) {
 
-		eventfd_t event;
-		eventfd_read(pcm->event_fd, &event);
-
-		if (event & 0xDEAD0000)
-			goto fail;
+		eventfd_t event = 0;
+		while (eventfd_read(pcm->event_fd, &event) == -1 && errno == EINTR)
+			continue;
 
 		/* This call synchronizes the ring buffer pointers and updates the
 		 * ioplug state. For non-blocking drains it also causes ioplug to drop

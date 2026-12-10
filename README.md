@@ -41,6 +41,9 @@ SPDX-License-Identifier: MIT
 >    `single-endpoint`). This may be needed for a (few, rare) devices which
 >    fail when presented with more than one SEP per codec.
 >
+> 1. Fixes for some upstream bugs, currently being tested before pushing
+>    upstream (from branch `fixes-wip`).
+>
 --------------------------------------------------
 
 > [!WARNING]

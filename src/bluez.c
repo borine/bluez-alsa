@@ -463,6 +463,7 @@ static void bluez_endpoint_set_configuration(GDBusMethodInvocation * inv, void *
 	struct ba_adapter * a = NULL;
 	struct ba_transport * t = NULL;
 	struct ba_device * d = NULL;
+	bool reconfiguring = false;
 
 	enum bluez_media_transport_state state = 0xFFFF;
 	char * device_path = NULL;
@@ -564,10 +565,36 @@ static void bluez_endpoint_set_configuration(GDBusMethodInvocation * inv, void *
 		goto fail;
 	}
 
+	if (t != NULL) {
+		/* This is a configuration change of an existing transport. */
+		reconfiguring = true;
+		/* release the reference taken by ba_transport_lookup() */
+		ba_transport_unref(t);
+		/* take a temporary reference to the device in case this is its only
+		 * associated transport. */
+		ba_device_ref(d);
+		/* free the old transport resources and stop its thread manager */
+		ba_transport_unref(t);
+		/* check that the old transport has terminated */
+		if ((t = ba_transport_lookup(d, transport_path)) != NULL) {
+			error("Transport reconfiguration failed: %s", transport_path);
+			ba_device_unref(d);
+			goto fail;
+		}
+	}
+
 	if ((t = ba_transport_new_a2dp(d, dbus_obj->profile, sender, transport_path,
 	                               sep, &configuration)) == NULL) {
 		error("Couldn't create new transport: %s", strerror(errno));
 		goto fail;
+	}
+
+	if (reconfiguring) {
+		/* remove the temporary device reference */
+		ba_device_unref(d);
+		/* restore the last reference that was removed from the old transport
+		 * onto the new one. */
+		ba_transport_ref(t);
 	}
 
 	/* Skip volume level initialization in case of A2DP/ASHA Source
